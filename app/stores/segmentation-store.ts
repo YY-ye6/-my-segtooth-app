@@ -9,6 +9,7 @@
  */
 
 import { create } from 'zustand'
+import { useMedicalStore } from './medical-store'
 import { SegmentationResult, SegmentationRequest, ModelInfo } from '../types/segmentation'
 
 // 分割 store 的类型定义
@@ -48,17 +49,114 @@ export const useSegmentationStore = create<SegmentationStore>((set, get) => ({
   // --- 操作方法实现 ---
 
   /**
-   * 执行医学影像分割任务
-   * @param request SegmentationRequest 类型，包含待分割的数据和参数
+   * 执行医学影像分割任务 - 调用本地 PSALM 模型
+   * @param request SegmentationRequest 类型，包含待分割的数据、文本提示和模型参数
+   *
+   * 功能说明：
+   * - 获取当前图像数据（从 medical-store）
+   * - 调用 /api/segment API 路由
+   * - API 路由会调用 Python 脚本在 conda psalm 环境中执行推理
+   * - 将分割结果（掩码、置信度等）存储到 results 中
    */
   segment: async (request: SegmentationRequest) => {
     set({ isSegmenting: true, error: null });
     try {
-      // TODO: 这里应调用后端分割 API，并将结果写入 results
-      console.log('Segmenting with request:', request);
-      // [占位] 分割结束，恢复状态
-      set({ isSegmenting: false });
+      console.log('Starting segmentation with prompt:', request.textPrompt);
+
+      // 获取当前图像数据
+      const medicalState = useMedicalStore.getState();
+      const imageData = medicalState.images.get(request.imageId);
+
+      if (!imageData) {
+        throw new Error('Image not found in store');
+      }
+
+      // 将 ImageData 转换为 Blob
+      const canvas = document.createElement('canvas');
+      canvas.width = imageData.width;
+      canvas.height = imageData.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Failed to get canvas context');
+      }
+      ctx.putImageData(imageData.data, 0, 0);
+
+      // 转换为 Blob
+      const blob = await new Promise<Blob>((resolve) => {
+        canvas.toBlob((b) => {
+          if (b) resolve(b);
+          else throw new Error('Failed to convert canvas to blob');
+        }, 'image/png');
+      });
+
+      // 构建 FormData
+      const formData = new FormData();
+      formData.append('image', blob, 'input.png');
+      formData.append('textPrompt', request.textPrompt);
+      formData.append('modelId', request.modelId);
+
+      console.log('Sending request to /api/segment...');
+
+      // 调用 API
+      const response = await fetch('/api/segment', {
+        method: 'POST',
+        body: formData,
+      });
+
+      if (!response.ok) {
+        const errorData = await response.json();
+        throw new Error(errorData.error || `HTTP error! status: ${response.status}`);
+      }
+
+      const apiResult = await response.json();
+
+      if (!apiResult.success) {
+        throw new Error(apiResult.error || 'Segmentation failed');
+      }
+
+      // 解码 base64 掩码
+      const maskData = apiResult.result;
+      const maskBytes = Uint8Array.from(atob(maskData.mask), c => c.charCodeAt(0));
+      const [height, width] = maskData.dimensions;  // API 返回 [height, width]
+      
+      // 调试：检查解码后的数据
+      console.log('Mask debug:', {
+        base64Length: maskData.mask.length,
+        decodedBytes: maskBytes.length,
+        expectedBytes: height * width,
+        dimensions: [height, width],
+        nonZeroPixels: maskBytes.filter(b => b > 0).length,
+      });
+
+      // 构建分割结果对象 - dimensions 保持 [width, height] 格式以便图像渲染使用
+      const result: SegmentationResult = {
+        id: crypto.randomUUID(),
+        mask: maskBytes,  // 直接使用解码后的 Uint8Array
+        confidence: maskData.confidence,
+        dimensions: [width, height],  // 转换为 [width, height]
+        metadata: {
+          modelId: maskData.model_id,
+          prompt: maskData.prompt,
+          timestamp: new Date().toISOString(),
+        },
+      };
+
+      // 将结果存入 store
+      set((state) => {
+        const newResults = new Map(state.results);
+        newResults.set(request.imageId, result);
+        return {
+          results: newResults,
+          isSegmenting: false,
+        };
+      });
+
+      console.log('Segmentation completed:', {
+        ...result,
+        mask: `Uint8Array(${result.mask.length})`,  // 避免打印整个数组
+      });
     } catch (error) {
+      console.error('Segmentation failed:', error);
       set({
         isSegmenting: false,
         error: error instanceof Error ? error.message : '分割失败',
@@ -68,23 +166,23 @@ export const useSegmentationStore = create<SegmentationStore>((set, get) => ({
 
   /**
    * 加载可用医学分割模型列表
-   * 实际应从后端接口获取, 这里为演示用 mock
+   * 使用本地 PSALM 模型配置
    */
   loadModels: async () => {
     try {
-      // TODO: 发起实际 API 请求加载可用模型
       console.log('Loading models');
-      // 示例模型占位
+      // PSALM 牙齿分割模型（从 run_segmentation.py 配置）
       set({
         availableModels: [
           {
-            id: 'model_v1',
-            name: 'Medical Segmentation Model V1',
-            description: 'Custom trained model for medical image segmentation',
-            inputFormats: ['png', 'jpg', 'nifti'],
-            version: '1.0.0',
+            id: 'teeth_multi_lr1e4_v2',
+            name: 'PSALM Teeth Segmentation',
+            description: 'PSALM model trained on teeth X-ray images with multi-prompt robustness',
+            inputFormats: ['png', 'jpg'],
+            version: 'teeth_multi_lr1e4_v2',
           },
         ],
+        selectedModelId: 'teeth_multi_lr1e4_v2', // 默认选中
       });
     } catch (error) {
       console.error('Failed to load models:', error);

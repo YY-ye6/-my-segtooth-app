@@ -1,17 +1,23 @@
 'use client';
 
-// 医学影像单张图片查看器组件
-// 作用：显示用户上传的 2D 医学图片（如 PNG/JPG），通过 canvas 渲染像素数据
+/**
+ * 医学影像单张图片查看器组件（增强版）
+ * 作用：显示用户上传的 2D 医学图片（如 PNG/JPG），并支持叠加显示 AI 分割结果
+ */
 
 import { useEffect, useRef } from 'react';
 import { useMedicalStore } from '../../stores/medical-store';
+import { useSegmentationStore } from '../../stores/segmentation-store';
 
 export function ImageViewer() {
   // canvasRef 用于引用 canvas DOM 元素
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
-  // 从 zustand 获取当前已加载的所有图片和当前被选中的数据 ID
+  // 从 medical store 获取当前已加载的所有图片和当前被选中的数据 ID
   const { images, currentDataId } = useMedicalStore();
+
+  // 从 segmentation store 获取分割结果和显示设置
+  const { results, showSegmentation, segmentationOpacity } = useSegmentationStore();
 
   useEffect(() => {
     // 若当前没有选中的数据或 canvas 未挂载，则不处理
@@ -21,16 +27,60 @@ export function ImageViewer() {
     const image = images.get(currentDataId);
     if (!image) return;
 
+    // 获取分割结果（如果存在）
+    const segmentationResult = results.get(currentDataId);
+
     const canvas = canvasRef.current;
     // 获取 canvas 2d 渲染上下文
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    // 设置 canvas 尺寸为图片宽高，并填充图片像素数据
+    // 设置 canvas 尺寸为图片宽高
     canvas.width = image.width;
     canvas.height = image.height;
+
+    // 绘制原始图片
     ctx.putImageData(image.data, 0, 0);
-  }, [images, currentDataId]);
+
+    // 如果需要显示分割结果且存在分割数据，则叠加绘制
+    if (showSegmentation && segmentationResult) {
+      const mask = segmentationResult.mask;
+      const [maskWidth, maskHeight] = segmentationResult.dimensions;
+
+      // 缩放掩码以匹配当前图片尺寸
+      const scaleX = image.width / maskWidth;
+      const scaleY = image.height / maskHeight;
+
+      // 使用绿色半透明遮罩表示分割区域
+      ctx.fillStyle = `rgba(0, 255, 0, ${segmentationOpacity * 0.5})`;
+
+      // 遍历掩码，绘制非零区域
+      for (let maskY = 0; maskY < maskHeight; maskY++) {
+        for (let maskX = 0; maskX < maskWidth; maskX++) {
+          const maskIndex = maskY * maskWidth + maskX;
+          if (mask[maskIndex] > 0) {
+            // 将掩码坐标映射到图像坐标
+            const x = Math.floor(maskX * scaleX);
+            const y = Math.floor(maskY * scaleY);
+            const w = Math.ceil(scaleX);
+            const h = Math.ceil(scaleY);
+            ctx.fillRect(x, y, w, h);
+          }
+        }
+      }
+
+      // 在角落显示分割信息
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+      ctx.fillRect(10, 10, 200, 60);
+      ctx.fillStyle = 'white';
+      ctx.font = '14px sans-serif';
+      ctx.fillText('AI Segmentation', 20, 30);
+      ctx.font = '12px sans-serif';
+      ctx.fillStyle = '#90EE90';
+      ctx.fillText(`Confidence: ${(segmentationResult.confidence * 100).toFixed(1)}%`, 20, 50);
+      ctx.fillText(`Prompt: "${segmentationResult.metadata.prompt}"`, 20, 65);
+    }
+  }, [images, currentDataId, results, showSegmentation, segmentationOpacity]);
 
   return (
     <div className="flex items-center justify-center w-full h-full bg-muted/20">

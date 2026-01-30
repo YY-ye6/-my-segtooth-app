@@ -1,6 +1,7 @@
 'use client';
 
 import { FileUploader } from './components/controls/FileUploader';
+import { SegmentationPanel } from './components/controls/SegmentationPanel';
 import { ImageViewer } from './components/viewer/ImageViewer';
 import { MultiPlaneViewer } from './components/viewer/MultiPlaneViewer';
 import { useMedicalStore } from './stores/medical-store';
@@ -67,13 +68,11 @@ export default function MedicalViewerPage() {
           )}
         </div>
 
-        {/* Right Panel - AI Segmentation (when implemented) */}
+        {/* Right Panel - AI Segmentation */}
         {currentDataId && (
-          <aside className="w-80 border rounded-lg p-4">
+          <aside className="w-80 border rounded-lg p-4 overflow-y-auto">
             <h2 className="text-lg font-semibold mb-4">AI Segmentation</h2>
-            <div className="text-sm text-muted-foreground">
-              Segmentation panel will be added here
-            </div>
+            <SegmentationPanel />
           </aside>
         )}
       </main>
