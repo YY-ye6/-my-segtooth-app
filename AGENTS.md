@@ -164,3 +164,7 @@ lib/
 - Use `useMemo` for expensive computations
 - Prefer `useRef` over state for DOM elements
 - Implement proper cleanup in useEffect return functions
+
+## Documentation Requirements
+
+- Save all generated markdown documentation files to the `docs/` directory
