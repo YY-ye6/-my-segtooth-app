@@ -1,11 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { exec } from 'child_process';
-import { promisify } from 'util';
+import { spawn } from 'child_process';
 import path from 'path';
 import fs from 'fs/promises';
-import os from 'os';
-
-const execAsync = promisify(exec);
 
 /**
  * Segment API Route
@@ -44,57 +40,83 @@ export async function POST(request: NextRequest) {
     const CONDA_ENV = 'psalm'; // 你的 conda 环境名称
     const PYTHON_SCRIPT = path.join(process.cwd(), 'scripts', 'run_segmentation.py');
 
-    // 方案1: 使用 conda run（不需要激活环境，直接运行）
-    const command = `conda run -n ${CONDA_ENV} python "${PYTHON_SCRIPT}" "${inputPath}" "${textPrompt}" "${outputDir}"`;
-
-    // 方案2: 如果方案1不行，可以先运行 'which conda' 找到正确的路径
-    // 或者手动指定 python 路径：
-    // const command = `/home/liuziye/anaconda3/envs/psalm/bin/python "${PYTHON_SCRIPT}" "${inputPath}" "${textPrompt}" "${outputDir}"`;
-
-    console.log('Executing segmentation command:', command);
-
-    // 执行分割
+    // 使用 spawn 流式读取 stdout/stderr，避免 exec 的 maxBuffer 限制
     console.log('Starting model inference...');
-    const { stdout, stderr } = await execAsync(command, {
-      timeout: 300000, // 5分钟超时（模型加载需要时间）
-      maxBuffer: 10 * 1024 * 1024, // 10MB缓冲区（用于大型mask数据）
-      shell: '/bin/bash',
-      env: {
-        ...process.env,
-        PYTHONUNBUFFERED: '1',
-      },
+    const stderrChunks: string[] = [];
+    const stdoutChunks: string[] = [];
+    const MAX_CAPTURED_CHARS = 32_000;
+
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(
+        'conda',
+        ['run', '-n', CONDA_ENV, 'python', PYTHON_SCRIPT, inputPath, textPrompt, outputDir],
+        {
+          env: {
+            ...process.env,
+            PYTHONUNBUFFERED: '1',
+          },
+        }
+      );
+
+      const timeoutMs = 300000;
+      const timeoutId = setTimeout(() => {
+        stderrChunks.push(`Process timeout after ${timeoutMs}ms`);
+        child.kill('SIGKILL');
+      }, timeoutMs);
+
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+
+      child.stdout.on('data', (chunk: string) => {
+        // 仍然保留少量 stdout 用于调试（脚本现在只会输出轻量 JSON）
+        stdoutChunks.push(chunk);
+        if (stdoutChunks.join('').length > MAX_CAPTURED_CHARS) {
+          stdoutChunks.splice(0, Math.max(0, stdoutChunks.length - 5));
+        }
+      });
+
+      child.stderr.on('data', (chunk: string) => {
+        stderrChunks.push(chunk);
+        if (stderrChunks.join('').length > MAX_CAPTURED_CHARS) {
+          stderrChunks.splice(0, Math.max(0, stderrChunks.length - 5));
+        }
+      });
+
+      child.on('error', (err) => {
+        clearTimeout(timeoutId);
+        reject(err);
+      });
+
+      child.on('close', (code, signal) => {
+        clearTimeout(timeoutId);
+        if (code === 0) {
+          resolve();
+          return;
+        }
+        const stderrTail = stderrChunks.join('').trim();
+        const stdoutTail = stdoutChunks.join('').trim();
+        reject(
+          new Error(
+            `Segmentation process failed (code=${code}, signal=${signal}).` +
+              (stderrTail ? `\nSTDERR:\n${stderrTail}` : '') +
+              (stdoutTail ? `\nSTDOUT:\n${stdoutTail}` : '')
+          )
+        );
+      });
     });
 
-    // 记录完整的输出用于调试
-    console.log('=== STDOUT ===');
-    console.log(stdout);
-    console.log('=== STDERR ===');
-    console.log(stderr || '(empty)');
-    console.log('==============');
-
-    if (stderr) {
-      console.error('Segmentation stderr:', stderr);
-    }
-
-    // 解析结果 - 处理可能的多行输出，只取最后一行有效的 JSON
-    let result;
-    const lines = stdout.trim().split('\n');
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i].trim();
-      if (line && line.startsWith('{')) {
-        try {
-          result = JSON.parse(line);
-          console.log('Parsed JSON from line', i + 1);
-          break;
-        } catch {
-          continue;
-        }
-      }
-    }
-
-    if (!result) {
-      throw new Error('Failed to parse JSON result from stdout');
-    }
+    // 结果从文件读取（避免 stdout 过大）
+    const outputPath = path.join(outputDir, 'segmentation_result.json');
+    const resultRaw = await fs.readFile(outputPath, 'utf8');
+    const result = JSON.parse(resultRaw) as {
+      error?: string;
+      masks: unknown;
+      mask_shape: [number, number];
+      num_masks: number;
+      model_id: string;
+      total_candidates: number;
+      confidence_threshold: number;
+    };
 
     if (result.error) {
       throw new Error(result.error);
@@ -103,17 +125,20 @@ export async function POST(request: NextRequest) {
     // 保留调试文件供检查
     console.log('Debug files preserved at:', sessionDir);
 
+    // 适配新的多目标返回格式
     return NextResponse.json({
       success: true,
       result: {
         id: crypto.randomUUID(),
-        mask: result.mask, // base64 编码的掩码
-        dimensions: result.mask_shape,
-        confidence: result.confidence,
+        masks: result.masks, // 多个掩码数组
+        maskShape: result.mask_shape,
+        numMasks: result.num_masks,
         metadata: {
           modelId: modelId || result.model_id,
           prompt: textPrompt,
           timestamp: new Date().toISOString(),
+          totalCandidates: result.total_candidates,
+          confidenceThreshold: result.confidence_threshold,
         },
       },
     });

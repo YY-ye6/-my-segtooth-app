@@ -60,6 +60,14 @@ class SegmentationArgs:
     version: str = field(default="llava_phi")
     seg_task: str = field(default="referring")
     model_map_name: str = field(default="psalm")
+    confidence_threshold: float = field(
+        default=0.5,
+        metadata={"help": "置信度阈值，低于此值的候选将被过滤"},
+    )
+    max_candidates: int = field(
+        default=16,
+        metadata={"help": "最多返回的候选数量"},
+    )
 
 
 class TeethSegmentor:
@@ -69,7 +77,6 @@ class TeethSegmentor:
         """初始化分割器并加载模型"""
         self.args = args
 
-        print("⏳ 正在加载模型...", file=sys.stderr)
         disable_torch_init()
         self.tokenizer, self.model, self.image_processor, _ = load_pretrained_model(
             args.checkpoint,
@@ -80,7 +87,6 @@ class TeethSegmentor:
             device="cuda",
         )
         self.model.to(device="cuda", dtype=torch.float).eval()
-        print("✅ 模型加载完成！\n", file=sys.stderr)
 
         # 设置对话模板
         conversation_lib.default_conversation = conversation_lib.conv_templates[
@@ -376,10 +382,6 @@ class TeethSegmentor:
         Returns:
             dict: 包含分割结果的字典
         """
-        print(
-            f'🎯 执行分割: image={image_path}, prompt="{text_prompt}"', file=sys.stderr
-        )
-
         # 调试：复制输入图像（已禁用）
         # if output_dir:
         #     debug_image_path = os.path.join(output_dir, "debug_input.png")
@@ -394,11 +396,7 @@ class TeethSegmentor:
         # 准备输入
         batch, pil_image = self._prepare_input(image_path, text_prompt)
 
-        print(f"📊 输入尺寸: {pil_image.size}", file=sys.stderr)
-        print(f"📊 处理后的图像尺寸: {batch['images'].shape}", file=sys.stderr)
-
         # 模型推理
-        print("🔄 开始模型推理...", file=sys.stderr)
         with torch.no_grad():
             outputs = self.model.eval_seg(
                 input_ids=batch["input_ids"],
@@ -419,19 +417,17 @@ class TeethSegmentor:
         image = cv2.imread(image_path)
         h, w = image.shape[:2]
 
-        print(f"✅ 推理完成: 检测到 {len(scores)} 个候选区域", file=sys.stderr)
         if len(scores) > 0:
             print(
-                f"📊 置信度分布: min={scores.min():.3f}, max={scores.max():.3f}, mean={scores.mean():.3f}",
+                f"Candidates: {len(scores)}, Conf: {scores.max():.2f}-{scores.min():.2f}",
                 file=sys.stderr,
             )
 
         # 处理结果
         if len(scores) == 0:
-            # 没有检测到，返回空掩码
-            best_mask = np.zeros((h, w), dtype=np.uint8)
-            confidence = 0.0
-            print("⚠️  警告: 未检测到分割区域", file=sys.stderr)
+            # 没有检测到，返回空结果列表
+            valid_masks = []
+            valid_confidences = []
         else:
             # 调整所有候选mask到原图尺寸
             resized_masks = []
@@ -440,55 +436,70 @@ class TeethSegmentor:
                     m.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST
                 )
                 resized_masks.append(resized)
-                print(
-                    f"   候选 {i}: score={scores[i]:.3f}, mask_pixels={resized.sum()}",
-                    file=sys.stderr,
-                )
             resized_masks = np.array(resized_masks)
 
-            # 选择置信度最高的结果
-            best_idx = np.argmax(scores)
-            best_mask = resized_masks[best_idx]
             # 将概率图转换为二值掩码（阈值 0.5）
-            best_mask = (best_mask > 0.5).astype(np.uint8)
-            confidence = float(scores[best_idx])
+            binary_masks = (resized_masks > 0.5).astype(np.uint8)
 
-            print(
-                f"✅ 最佳候选: index={best_idx}, confidence={confidence:.3f}, mask_pixels={best_mask.sum()}",
-                file=sys.stderr,
-            )
+            # 过滤：保留置信度高于阈值的候选
+            threshold = self.args.confidence_threshold
+            valid_indices = np.where(scores >= threshold)[0]
 
-            # 如果最佳候选的掩码为空，尝试其他候选
-            if best_mask.sum() == 0 and len(scores) > 1:
-                # 按像素数量排序
-                pixel_counts = [m.sum() for m in resized_masks]
-                non_empty_idx = np.argmax(pixel_counts)
-                if pixel_counts[non_empty_idx] > 0:
-                    best_mask = resized_masks[non_empty_idx]
-                    confidence = float(scores[non_empty_idx])
-                    print(
-                        f"⚠️  切换到非空候选: index={non_empty_idx}, pixels={pixel_counts[non_empty_idx]}",
-                        file=sys.stderr,
-                    )
+            if len(valid_indices) == 0:
+                # 没有候选超过阈值，返回最高置信度的结果作为fallback
+                best_idx = np.argmax(scores)
+                valid_indices = [best_idx]
+
+            # 收集所有有效的掩码
+            valid_masks = []
+            valid_confidences = []
+            for idx in valid_indices:
+                mask = binary_masks[idx]
+                # 跳过空掩码
+                if mask.sum() == 0:
+                    continue
+                valid_masks.append(mask)
+                valid_confidences.append(float(scores[idx]))
+
+            # 按置信度降序排序
+            if len(valid_masks) > 1:
+                sort_indices = np.argsort(valid_confidences)[::-1]
+                valid_masks = [valid_masks[i] for i in sort_indices]
+                valid_confidences = [valid_confidences[i] for i in sort_indices]
+
+            # 限制最大返回数量
+            if len(valid_masks) > self.args.max_candidates:
+                valid_masks = valid_masks[: self.args.max_candidates]
+                valid_confidences = valid_confidences[: self.args.max_candidates]
 
         # 保存调试可视化（已禁用）
         # if output_dir:
-        #     self._save_debug_visualization(
-        #         image_path, best_mask, output_dir, text_prompt, confidence
-        #     )
+        #     for i, (mask, conf) in enumerate(zip(valid_masks, valid_confidences)):
+        #         self._save_debug_visualization(
+        #             image_path, mask, output_dir, f"{text_prompt}_{i}", conf
+        #         )
 
-        # 将掩码转换为 base64 编码
-        mask_bytes = best_mask.astype(np.uint8).tobytes()
-        mask_b64 = base64.b64encode(mask_bytes).decode("utf-8")
+        # 将所有掩码转换为 base64 编码
+        masks_data = []
+        for mask, conf in zip(valid_masks, valid_confidences):
+            mask_bytes = mask.astype(np.uint8).tobytes()
+            mask_b64 = base64.b64encode(mask_bytes).decode("utf-8")
+            masks_data.append(
+                {
+                    "mask": mask_b64,
+                    "confidence": conf,
+                    "mask_pixels": int(mask.sum()),
+                }
+            )
 
         result = {
-            "mask": mask_b64,
+            "masks": masks_data,
             "mask_shape": [h, w],
-            "confidence": confidence,
+            "num_masks": len(valid_masks),
             "prompt": text_prompt,
             "model_id": "teeth_multi_lr1e4_v2",
-            "num_candidates": len(scores),
-            "mask_pixels": int(best_mask.sum()),  # 调试信息
+            "total_candidates": len(scores),
+            "confidence_threshold": self.args.confidence_threshold,
         }
 
         return result
@@ -528,8 +539,9 @@ def main():
         with open(output_path, "w") as f:
             json.dump(result, f)
 
-        # 同时输出到 stdout（供 Next.js API 捕获）
-        print(json.dumps(result))
+        # stdout 只输出轻量信息，避免 Node.js exec maxBuffer 溢出
+        # Next.js API 会直接从 output_dir 读取 segmentation_result.json
+        print(json.dumps({"success": True, "result_path": output_path}))
 
     except Exception as e:
         import traceback

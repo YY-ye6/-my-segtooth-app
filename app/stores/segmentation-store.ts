@@ -114,30 +114,37 @@ export const useSegmentationStore = create<SegmentationStore>((set, get) => ({
         throw new Error(apiResult.error || 'Segmentation failed');
       }
 
-      // 解码 base64 掩码
+      // 解码 base64 掩码（支持多目标）
       const maskData = apiResult.result;
-      const maskBytes = Uint8Array.from(atob(maskData.mask), c => c.charCodeAt(0));
-      const [height, width] = maskData.dimensions;  // API 返回 [height, width]
-      
-      // 调试：检查解码后的数据
-      console.log('Mask debug:', {
-        base64Length: maskData.mask.length,
-        decodedBytes: maskBytes.length,
-        expectedBytes: height * width,
-        dimensions: [height, width],
-        nonZeroPixels: maskBytes.filter(b => b > 0).length,
+      const [height, width] = maskData.maskShape;  // API 返回 [height, width]
+
+      // 解码所有掩码
+      const decodedMasks = maskData.masks.map((m: { mask: string; confidence: number; mask_pixels: number }) => {
+        const maskBytes = Uint8Array.from(atob(m.mask), c => c.charCodeAt(0));
+        return {
+          mask: maskBytes,
+          confidence: m.confidence,
+          maskPixels: m.mask_pixels,
+        };
       });
 
-      // 构建分割结果对象 - dimensions 保持 [width, height] 格式以便图像渲染使用
+      // 调试：检查解码后的数据
+      console.log('Mask debug:', {
+        numMasks: decodedMasks.length,
+        maskShape: [height, width],
+        totalPixels: decodedMasks.reduce((sum, m) => sum + m.maskPixels, 0),
+      });
+
+      // 构建分割结果对象
       const result: SegmentationResult = {
         id: crypto.randomUUID(),
-        mask: maskBytes,  // 直接使用解码后的 Uint8Array
-        confidence: maskData.confidence,
-        dimensions: [width, height],  // 转换为 [width, height]
+        masks: decodedMasks,  // 多个掩码数组
+        maskShape: [width, height],  // 转换为 [width, height] 以便图像渲染使用
         metadata: {
-          modelId: maskData.model_id,
-          prompt: maskData.prompt,
-          timestamp: new Date().toISOString(),
+          modelId: maskData.metadata.modelId,
+          prompt: maskData.metadata.prompt,
+          timestamp: maskData.metadata.timestamp,
+          numMasks: maskData.numMasks,
         },
       };
 
@@ -152,8 +159,10 @@ export const useSegmentationStore = create<SegmentationStore>((set, get) => ({
       });
 
       console.log('Segmentation completed:', {
-        ...result,
-        mask: `Uint8Array(${result.mask.length})`,  // 避免打印整个数组
+        id: result.id,
+        numMasks: result.masks.length,
+        maskShape: result.maskShape,
+        metadata: result.metadata,
       });
     } catch (error) {
       console.error('Segmentation failed:', error);

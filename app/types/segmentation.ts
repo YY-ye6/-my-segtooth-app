@@ -10,13 +10,17 @@ export interface SegmentationRequest {
 
 export interface SegmentationResult {
   id: string;
-  mask: Uint8Array;
-  confidence: number;
-  dimensions: [number, number];
+  masks: Array<{
+    mask: Uint8Array;
+    confidence: number;
+    maskPixels: number;
+  }>;
+  maskShape: [number, number];  // [width, height]
   metadata: {
     modelId: string;
     prompt: string;
     timestamp: string;
+    numMasks: number;
   };
 }
 
