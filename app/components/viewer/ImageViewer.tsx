@@ -5,7 +5,7 @@
  * 作用：显示用户上传的 2D 医学图片（如 PNG/JPG），并支持叠加显示 AI 分割结果
  */
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useMedicalStore } from '../../stores/medical-store';
 import { useSegmentationStore } from '../../stores/segmentation-store';
 
@@ -18,6 +18,10 @@ export function ImageViewer() {
 
   // 从 segmentation store 获取分割结果和显示设置
   const { results, showSegmentation, segmentationOpacity } = useSegmentationStore();
+  const segmentationResult = useMemo(
+    () => (currentDataId ? results.get(currentDataId) : undefined),
+    [currentDataId, results]
+  );
 
   useEffect(() => {
     // 若当前没有选中的数据或 canvas 未挂载，则不处理
@@ -26,9 +30,6 @@ export function ImageViewer() {
     // 根据当前 ID 获取图片对象（Image2D 类型，包含像素数据）
     const image = images.get(currentDataId);
     if (!image) return;
-
-    // 获取分割结果（如果存在）
-    const segmentationResult = results.get(currentDataId);
 
     const canvas = canvasRef.current;
     // 获取 canvas 2d 渲染上下文
@@ -83,41 +84,56 @@ export function ImageViewer() {
         }
       });
 
-      // 在角落显示分割信息
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
-      const infoHeight = 45 + masks.length * 15;
-      ctx.fillRect(10, 10, 250, infoHeight);
-
-      ctx.fillStyle = 'white';
-      ctx.font = '14px sans-serif';
-      ctx.fillText(`AI Segmentation (${masks.length} object${masks.length > 1 ? 's' : ''})`, 20, 30);
-
-      ctx.font = '12px sans-serif';
-      ctx.fillText(`Prompt: "${segmentationResult.metadata.prompt}"`, 20, 50);
-
-      // 显示每个掩码的置信度
-      masks.forEach((maskData, index) => {
-        const colorNames = ['Green', 'Red', 'Blue', 'Yellow', 'Cyan', 'Magenta'];
-        const colorName = colorNames[index % colorNames.length];
-        ctx.fillStyle = colorName === 'Green' ? '#90EE90' :
-                       colorName === 'Red' ? '#FF6B6B' :
-                       colorName === 'Blue' ? '#6B6BFF' :
-                       colorName === 'Yellow' ? '#FFFF90' :
-                       colorName === 'Cyan' ? '#90FFFF' : '#FF90FF';
-        ctx.fillText(`${colorName}: ${(maskData.confidence * 100).toFixed(1)}% (${maskData.maskPixels} px)`,
-                     20, 65 + index * 15);
-      });
     }
   }, [images, currentDataId, results, showSegmentation, segmentationOpacity]);
 
+  const colorNames = ['Green', 'Red', 'Blue', 'Yellow', 'Cyan', 'Magenta'];
+  const colorHexes = ['#22c55e', '#f43f5e', '#3b82f6', '#eab308', '#06b6d4', '#d946ef'];
+
   return (
-    <div className="flex items-center justify-center w-full h-full bg-muted/20">
+    <div className="flex flex-col items-center justify-center w-full h-full bg-muted/20 p-2">
       {currentDataId ? (
-        // 有已加载图片时，显示 canvas，内容由 useEffect 渲染
-        <canvas
-          ref={canvasRef}
-          className="max-w-full max-h-full object-contain"
-        />
+        <>
+          {/* 有已加载图片时，显示 canvas，内容由 useEffect 渲染 */}
+          <canvas
+            ref={canvasRef}
+            className="max-w-full max-h-full object-contain"
+          />
+
+          {showSegmentation && segmentationResult && segmentationResult.masks.length > 0 ? (
+            <div className="mt-3 w-full rounded-2xl border border-border/80 bg-background p-4">
+              <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
+                <h3 className="text-xl font-semibold tracking-tight text-foreground">
+                  分割结果 ({segmentationResult.masks.length} 个对象)
+                </h3>
+                <p className="text-sm text-muted-foreground">
+                  提示词: &quot;{segmentationResult.metadata.prompt}&quot;
+                </p>
+              </div>
+
+              <div className="mt-3 flex flex-wrap gap-3">
+                {segmentationResult.masks.map((maskData, index) => (
+                  <div
+                    key={`${index}-${maskData.confidence}`}
+                    className="flex min-w-[260px] items-center gap-3 rounded-xl border border-border bg-card px-4 py-3"
+                  >
+                    <span
+                      className="inline-block h-5 w-5 rounded-full"
+                      style={{ backgroundColor: colorHexes[index % colorHexes.length] }}
+                    />
+                    <span className="text-base font-medium text-foreground">{colorNames[index % colorNames.length]}</span>
+                    <span className="text-sm text-muted-foreground">
+                      置信度: {(maskData.confidence * 100).toFixed(1)}%
+                    </span>
+                    <span className="text-sm text-muted-foreground">
+                      像素: {maskData.maskPixels.toLocaleString()}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </>
       ) : (
         // 未加载图片时，提示用户
         <div className="text-muted-foreground text-center">
