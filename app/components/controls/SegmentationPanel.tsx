@@ -13,6 +13,7 @@ import { useMedicalStore } from '../../stores/medical-store';
 export function SegmentationPanel() {
   // 文本提示输入状态
   const [textPrompt, setTextPrompt] = useState('segment the teeth');
+  const [targetMode, setTargetMode] = useState<'single' | 'multi'>('single');
 
   // 从 segmentation store 获取状态和方法
   const {
@@ -48,10 +49,11 @@ export function SegmentationPanel() {
       imageId: currentDataId,
       textPrompt: textPrompt.trim(),
       modelId: selectedModelId,
+      targetMode,
     };
 
     await segment(request);
-  }, [currentDataId, selectedModelId, textPrompt, segment]);
+  }, [currentDataId, selectedModelId, textPrompt, targetMode, segment]);
 
   // 清除当前图像的分割结果
   const handleClearSegmentation = useCallback(() => {
@@ -105,6 +107,19 @@ export function SegmentationPanel() {
         <p className="text-xs text-muted-foreground">
           Describe what you want to segment in the image
         </p>
+      </div>
+
+      <div className="space-y-2">
+        <label className="text-sm font-medium">Target Mode</label>
+        <select
+          value={targetMode}
+          onChange={(e) => setTargetMode(e.target.value as 'single' | 'multi')}
+          className="w-full px-3 py-2 border rounded-md text-sm bg-background"
+          disabled={isSegmenting}
+        >
+          <option value="single">Single Target（单目标）</option>
+          <option value="multi">Multiple Targets（多目标）</option>
+        </select>
       </div>
 
       {/* 执行分割按钮 */}

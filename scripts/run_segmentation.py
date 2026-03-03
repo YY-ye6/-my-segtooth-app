@@ -15,6 +15,7 @@ import sys
 import os
 import json
 import base64
+import re
 import numpy as np
 from PIL import Image
 import torch
@@ -65,8 +66,20 @@ class SegmentationArgs:
         metadata={"help": "置信度阈值，低于此值的候选将被过滤"},
     )
     max_candidates: int = field(
-        default=1,
-        metadata={"help": "最多返回的候选数量（单牙分割场景固定为 1）"},
+        default=16,
+        metadata={"help": "多目标分割时最多返回的候选数量"},
+    )
+    dedup_iou_threshold: float = field(
+        default=0.6,
+        metadata={"help": "多目标掩码去重的 IoU 阈值"},
+    )
+    dedup_overlap_threshold: float = field(
+        default=0.85,
+        metadata={"help": "多目标掩码去重的重叠率阈值（处理包含关系）"},
+    )
+    target_mode: str = field(
+        default="single",
+        metadata={"help": "分割模式：single 或 multi"},
     )
 
 
@@ -370,7 +383,55 @@ class TeethSegmentor:
         except Exception as e:
             print(f"⚠️  保存可视化失败: {e}", file=sys.stderr)
 
-    def run_segmentation(self, image_path: str, text_prompt: str, output_dir: str = ""):
+    def _estimate_target_count_from_prompt(self, text_prompt: str) -> int:
+        """从提示词粗略推断目标数量（仅用于 multi 模式限流）"""
+        nums = re.findall(r"\b\d{1,2}\b", text_prompt)
+        valid = [n for n in nums if 1 <= int(n) <= 32]
+        return len(set(valid))
+
+    def _mask_overlap_metrics(self, mask_a: np.ndarray, mask_b: np.ndarray):
+        """计算两个二值掩码的 IoU 与最大覆盖率"""
+        inter = np.logical_and(mask_a > 0, mask_b > 0).sum()
+        if inter == 0:
+            return 0.0, 0.0
+
+        area_a = (mask_a > 0).sum()
+        area_b = (mask_b > 0).sum()
+        union = area_a + area_b - inter
+
+        iou = float(inter / union) if union > 0 else 0.0
+        overlap = float(max(inter / area_a, inter / area_b))
+        return iou, overlap
+
+    def _deduplicate_masks(self, masks, confidences):
+        """按置信度顺序去除高度重叠的重复掩码"""
+        kept_masks = []
+        kept_confidences = []
+
+        for mask, conf in zip(masks, confidences):
+            is_duplicate = False
+            for kept_mask in kept_masks:
+                iou, overlap = self._mask_overlap_metrics(mask, kept_mask)
+                if (
+                    iou >= self.args.dedup_iou_threshold
+                    or overlap >= self.args.dedup_overlap_threshold
+                ):
+                    is_duplicate = True
+                    break
+
+            if not is_duplicate:
+                kept_masks.append(mask)
+                kept_confidences.append(conf)
+
+        return kept_masks, kept_confidences
+
+    def run_segmentation(
+        self,
+        image_path: str,
+        text_prompt: str,
+        output_dir: str = "",
+        target_mode: str = "single",
+    ):
         """
         执行分割推理
 
@@ -464,15 +525,39 @@ class TeethSegmentor:
                 valid_confidences.append(float(scores[idx]))
                 valid_areas.append(area)
 
-            # 单牙分割只保留一个结果：
-            # 先按置信度降序，再按面积降序，减少返回噪声小块掩码的概率
+            # 按置信度降序排序（多目标模式会保留多个候选）
             if len(valid_masks) > 1:
+                sort_indices = np.argsort(valid_confidences)[::-1]
+                valid_masks = [valid_masks[i] for i in sort_indices]
+                valid_confidences = [valid_confidences[i] for i in sort_indices]
+                valid_areas = [valid_areas[i] for i in sort_indices]
+
+            # single: 仅保留最佳一个；multi: 保留多个候选（限制上限）
+            if target_mode == "single" and len(valid_masks) > 1:
+                # 先按置信度，再按面积，优先保留更可靠且更完整的掩码
                 best_idx = max(
                     range(len(valid_masks)),
                     key=lambda i: (valid_confidences[i], valid_areas[i]),
                 )
                 valid_masks = [valid_masks[best_idx]]
                 valid_confidences = [valid_confidences[best_idx]]
+
+            if target_mode == "multi":
+                # 先做去重，避免同一颗牙齿的多个相似掩码同时返回
+                valid_masks, valid_confidences = self._deduplicate_masks(
+                    valid_masks, valid_confidences
+                )
+
+                # 根据提示词中的牙位数字估计目标数量（如 "8 and 9" => 2）
+                estimated_count = self._estimate_target_count_from_prompt(text_prompt)
+                if estimated_count > 0:
+                    limit = min(self.args.max_candidates, estimated_count)
+                else:
+                    limit = self.args.max_candidates
+
+                if len(valid_masks) > limit:
+                    valid_masks = valid_masks[:limit]
+                    valid_confidences = valid_confidences[:limit]
 
             # 极端情况下（阈值过滤后为空），退化到全局最高分候选
             if len(valid_masks) == 0 and len(scores) > 0:
@@ -508,6 +593,7 @@ class TeethSegmentor:
             "num_masks": len(valid_masks),
             "prompt": text_prompt,
             "model_id": "teeth_multi_lr1e4_v2",
+            "target_mode": target_mode,
             "total_candidates": len(scores),
             "confidence_threshold": self.args.confidence_threshold,
         }
@@ -516,13 +602,13 @@ class TeethSegmentor:
 
 
 def main():
-    if len(sys.argv) != 4:
+    if len(sys.argv) not in (4, 5):
         print(
-            "Usage: python run_segmentation.py <image_path> <text_prompt> <output_dir>",
+            "Usage: python run_segmentation.py <image_path> <text_prompt> <output_dir> [target_mode]",
             file=sys.stderr,
         )
         print(
-            'Example: python run_segmentation.py /path/to/image.jpg "tooth11" ./output',
+            'Example: python run_segmentation.py /path/to/image.jpg "tooth11" ./output multi',
             file=sys.stderr,
         )
         sys.exit(1)
@@ -530,19 +616,25 @@ def main():
     image_path = sys.argv[1]
     text_prompt = sys.argv[2]
     output_dir = sys.argv[3]
+    target_mode = sys.argv[4] if len(sys.argv) == 5 else "single"
+    if target_mode not in ("single", "multi"):
+        print(f"Invalid target_mode: {target_mode}, fallback to single", file=sys.stderr)
+        target_mode = "single"
 
     # 确保输出目录存在
     os.makedirs(output_dir, exist_ok=True)
 
     try:
         # 创建配置
-        args = SegmentationArgs()
+        args = SegmentationArgs(target_mode=target_mode)
 
         # 创建分割器（这会加载模型）
         segmentor = TeethSegmentor(args)
 
         # 执行分割
-        result = segmentor.run_segmentation(image_path, text_prompt, output_dir)
+        result = segmentor.run_segmentation(
+            image_path, text_prompt, output_dir, target_mode=target_mode
+        )
 
         # 保存结果为 JSON
         output_path = os.path.join(output_dir, "segmentation_result.json")

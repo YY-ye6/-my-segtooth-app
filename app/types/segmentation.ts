@@ -4,6 +4,7 @@ export interface SegmentationRequest {
   imageId: string;
   textPrompt: string;
   modelId: string;
+  targetMode?: 'single' | 'multi';
   sliceIndex?: number;
   plane?: ViewPlane;
 }

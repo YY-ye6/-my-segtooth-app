@@ -95,6 +95,7 @@ export const useSegmentationStore = create<SegmentationStore>((set, get) => ({
       formData.append('image', blob, 'input.png');
       formData.append('textPrompt', request.textPrompt);
       formData.append('modelId', request.modelId);
+      formData.append('targetMode', request.targetMode || 'single');
 
       console.log('Sending request to /api/segment...');
 

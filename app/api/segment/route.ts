@@ -13,6 +13,11 @@ export async function POST(request: NextRequest) {
     const image = formData.get('image') as File;
     const textPrompt = formData.get('textPrompt') as string;
     const modelId = formData.get('modelId') as string;
+    const targetModeRaw = formData.get('targetMode');
+    const targetMode =
+      targetModeRaw === 'multi' || targetModeRaw === 'single'
+        ? targetModeRaw
+        : 'single';
 
     if (!image || !textPrompt) {
       return NextResponse.json(
@@ -49,7 +54,7 @@ export async function POST(request: NextRequest) {
     await new Promise<void>((resolve, reject) => {
       const child = spawn(
         'conda',
-        ['run', '-n', CONDA_ENV, 'python', PYTHON_SCRIPT, inputPath, textPrompt, outputDir],
+        ['run', '-n', CONDA_ENV, 'python', PYTHON_SCRIPT, inputPath, textPrompt, outputDir, targetMode],
         {
           env: {
             ...process.env,
