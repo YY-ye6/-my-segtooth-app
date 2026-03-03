@@ -104,7 +104,7 @@ export function ImageViewer() {
                        colorName === 'Blue' ? '#6B6BFF' :
                        colorName === 'Yellow' ? '#FFFF90' :
                        colorName === 'Cyan' ? '#90FFFF' : '#FF90FF';
-        ctx.fillText(`${colorName}: ${(maskData.confidence * 100).toFixed(1)}% (${maskData.mask_pixels} px)`,
+        ctx.fillText(`${colorName}: ${(maskData.confidence * 100).toFixed(1)}% (${maskData.maskPixels} px)`,
                      20, 65 + index * 15);
       });
     }

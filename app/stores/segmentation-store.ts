@@ -132,7 +132,7 @@ export const useSegmentationStore = create<SegmentationStore>((set, get) => ({
       console.log('Mask debug:', {
         numMasks: decodedMasks.length,
         maskShape: [height, width],
-        totalPixels: decodedMasks.reduce((sum, m) => sum + m.maskPixels, 0),
+        totalPixels: decodedMasks.reduce((sum: number, m: { maskPixels: number }) => sum + m.maskPixels, 0),
       });
 
       // 构建分割结果对象

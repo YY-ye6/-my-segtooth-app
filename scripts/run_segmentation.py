@@ -65,8 +65,8 @@ class SegmentationArgs:
         metadata={"help": "置信度阈值，低于此值的候选将被过滤"},
     )
     max_candidates: int = field(
-        default=16,
-        metadata={"help": "最多返回的候选数量"},
+        default=1,
+        metadata={"help": "最多返回的候选数量（单牙分割场景固定为 1）"},
     )
 
 
@@ -453,24 +453,34 @@ class TeethSegmentor:
             # 收集所有有效的掩码
             valid_masks = []
             valid_confidences = []
+            valid_areas = []
             for idx in valid_indices:
                 mask = binary_masks[idx]
+                area = int(mask.sum())
                 # 跳过空掩码
-                if mask.sum() == 0:
+                if area == 0:
                     continue
                 valid_masks.append(mask)
                 valid_confidences.append(float(scores[idx]))
+                valid_areas.append(area)
 
-            # 按置信度降序排序
+            # 单牙分割只保留一个结果：
+            # 先按置信度降序，再按面积降序，减少返回噪声小块掩码的概率
             if len(valid_masks) > 1:
-                sort_indices = np.argsort(valid_confidences)[::-1]
-                valid_masks = [valid_masks[i] for i in sort_indices]
-                valid_confidences = [valid_confidences[i] for i in sort_indices]
+                best_idx = max(
+                    range(len(valid_masks)),
+                    key=lambda i: (valid_confidences[i], valid_areas[i]),
+                )
+                valid_masks = [valid_masks[best_idx]]
+                valid_confidences = [valid_confidences[best_idx]]
 
-            # 限制最大返回数量
-            if len(valid_masks) > self.args.max_candidates:
-                valid_masks = valid_masks[: self.args.max_candidates]
-                valid_confidences = valid_confidences[: self.args.max_candidates]
+            # 极端情况下（阈值过滤后为空），退化到全局最高分候选
+            if len(valid_masks) == 0 and len(scores) > 0:
+                best_idx = int(np.argmax(scores))
+                fallback_mask = binary_masks[best_idx]
+                if fallback_mask.sum() > 0:
+                    valid_masks = [fallback_mask]
+                    valid_confidences = [float(scores[best_idx])]
 
         # 保存调试可视化（已禁用）
         # if output_dir:
