@@ -15,7 +15,6 @@ import sys
 import os
 import json
 import base64
-import re
 import numpy as np
 from PIL import Image
 import torch
@@ -66,8 +65,8 @@ class SegmentationArgs:
         metadata={"help": "置信度阈值，低于此值的候选将被过滤"},
     )
     max_candidates: int = field(
-        default=16,
-        metadata={"help": "多目标分割时最多返回的候选数量"},
+        default=32,
+        metadata={"help": "多目标去重聚类后最多返回的候选数量"},
     )
     dedup_iou_threshold: float = field(
         default=0.6,
@@ -76,6 +75,14 @@ class SegmentationArgs:
     dedup_overlap_threshold: float = field(
         default=0.85,
         metadata={"help": "多目标掩码去重的重叠率阈值（处理包含关系）"},
+    )
+    multi_relative_conf_threshold: float = field(
+        default=0.78,
+        metadata={"help": "多目标模式下，相对最高分的置信度保留比例"},
+    )
+    multi_conf_gap_threshold: float = field(
+        default=0.18,
+        metadata={"help": "多目标模式下，置信度断崖阈值（用于截断尾部）"},
     )
     target_mode: str = field(
         default="single",
@@ -383,12 +390,6 @@ class TeethSegmentor:
         except Exception as e:
             print(f"⚠️  保存可视化失败: {e}", file=sys.stderr)
 
-    def _estimate_target_count_from_prompt(self, text_prompt: str) -> int:
-        """从提示词粗略推断目标数量（仅用于 multi 模式限流）"""
-        nums = re.findall(r"\b\d{1,2}\b", text_prompt)
-        valid = [n for n in nums if 1 <= int(n) <= 32]
-        return len(set(valid))
-
     def _mask_overlap_metrics(self, mask_a: np.ndarray, mask_b: np.ndarray):
         """计算两个二值掩码的 IoU 与最大覆盖率"""
         inter = np.logical_and(mask_a > 0, mask_b > 0).sum()
@@ -403,27 +404,97 @@ class TeethSegmentor:
         overlap = float(max(inter / area_a, inter / area_b))
         return iou, overlap
 
-    def _deduplicate_masks(self, masks, confidences):
-        """按置信度顺序去除高度重叠的重复掩码"""
-        kept_masks = []
-        kept_confidences = []
+    def _select_cluster_representatives(self, masks, confidences):
+        """
+        对掩码按重叠关系进行聚类，每个簇保留一个最高质量代表掩码。
+        这里的“簇”可以近似理解为同一颗牙齿的重复候选。
+        """
+        count = len(masks)
+        if count <= 1:
+            return masks, confidences
 
-        for mask, conf in zip(masks, confidences):
-            is_duplicate = False
-            for kept_mask in kept_masks:
-                iou, overlap = self._mask_overlap_metrics(mask, kept_mask)
+        # 构建邻接表：重叠显著的两个掩码视为同一簇
+        neighbors = [[] for _ in range(count)]
+        for i in range(count):
+            for j in range(i + 1, count):
+                iou, overlap = self._mask_overlap_metrics(masks[i], masks[j])
                 if (
                     iou >= self.args.dedup_iou_threshold
                     or overlap >= self.args.dedup_overlap_threshold
                 ):
-                    is_duplicate = True
-                    break
+                    neighbors[i].append(j)
+                    neighbors[j].append(i)
 
-            if not is_duplicate:
-                kept_masks.append(mask)
-                kept_confidences.append(conf)
+        # 连通分量聚类
+        visited = [False] * count
+        clusters = []
+        for start in range(count):
+            if visited[start]:
+                continue
+            stack = [start]
+            visited[start] = True
+            cluster = []
+            while stack:
+                cur = stack.pop()
+                cluster.append(cur)
+                for nxt in neighbors[cur]:
+                    if not visited[nxt]:
+                        visited[nxt] = True
+                        stack.append(nxt)
+            clusters.append(cluster)
 
-        return kept_masks, kept_confidences
+        # 每个簇选择代表：优先置信度，其次面积
+        areas = [int((mask > 0).sum()) for mask in masks]
+        representative_indices = []
+        for cluster in clusters:
+            best_idx = max(
+                cluster,
+                key=lambda idx: (confidences[idx], areas[idx]),
+            )
+            representative_indices.append(best_idx)
+
+        # 全局按置信度降序返回
+        representative_indices.sort(key=lambda idx: confidences[idx], reverse=True)
+        selected_masks = [masks[idx] for idx in representative_indices]
+        selected_confidences = [confidences[idx] for idx in representative_indices]
+        return selected_masks, selected_confidences
+
+    def _prune_low_quality_multi_candidates(self, masks, confidences):
+        """
+        在 multi 模式中裁掉低质量尾部候选：
+        1) 先找置信度序列的最大断崖点进行截断；
+        2) 再使用相对最高分阈值过滤。
+        """
+        if len(confidences) <= 1:
+            return masks, confidences
+
+        cut_idx = len(confidences)
+        for i in range(len(confidences) - 1):
+            gap = confidences[i] - confidences[i + 1]
+            if gap >= self.args.multi_conf_gap_threshold:
+                cut_idx = i + 1
+                break
+
+        pruned_masks = masks[:cut_idx]
+        pruned_confidences = confidences[:cut_idx]
+
+        top_conf = pruned_confidences[0]
+        relative_threshold = max(
+            self.args.confidence_threshold,
+            top_conf * self.args.multi_relative_conf_threshold,
+        )
+
+        final_masks = []
+        final_confidences = []
+        for mask, conf in zip(pruned_masks, pruned_confidences):
+            if conf >= relative_threshold:
+                final_masks.append(mask)
+                final_confidences.append(conf)
+
+        if len(final_masks) == 0:
+            return [masks[0]], [confidences[0]]
+
+        return final_masks, final_confidences
 
     def run_segmentation(
         self,
@@ -543,21 +614,21 @@ class TeethSegmentor:
                 valid_confidences = [valid_confidences[best_idx]]
 
             if target_mode == "multi":
-                # 先做去重，避免同一颗牙齿的多个相似掩码同时返回
-                valid_masks, valid_confidences = self._deduplicate_masks(
+                # 先按重叠聚类，每簇只保留一个代表掩码（避免同牙重复）
+                valid_masks, valid_confidences = self._select_cluster_representatives(
                     valid_masks, valid_confidences
                 )
 
-                # 根据提示词中的牙位数字估计目标数量（如 "8 and 9" => 2）
-                estimated_count = self._estimate_target_count_from_prompt(text_prompt)
-                if estimated_count > 0:
-                    limit = min(self.args.max_candidates, estimated_count)
-                else:
-                    limit = self.args.max_candidates
+                # 裁剪明显低质量的尾部候选，减少伪阳性
+                valid_masks, valid_confidences = (
+                    self._prune_low_quality_multi_candidates(
+                        valid_masks, valid_confidences
+                    )
+                )
 
-                if len(valid_masks) > limit:
-                    valid_masks = valid_masks[:limit]
-                    valid_confidences = valid_confidences[:limit]
+                if len(valid_masks) > self.args.max_candidates:
+                    valid_masks = valid_masks[: self.args.max_candidates]
+                    valid_confidences = valid_confidences[: self.args.max_candidates]
 
             # 极端情况下（阈值过滤后为空），退化到全局最高分候选
             if len(valid_masks) == 0 and len(scores) > 0:
