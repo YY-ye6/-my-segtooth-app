@@ -15,6 +15,7 @@ import sys
 import os
 import json
 import base64
+import re
 import numpy as np
 from PIL import Image
 import torch
@@ -459,6 +460,126 @@ class TeethSegmentor:
         selected_confidences = [confidences[idx] for idx in representative_indices]
         return selected_masks, selected_confidences
 
+    def _extract_tooth_numbers(self, text_prompt: str):
+        """从提示词提取 Universal 牙号（1-32）"""
+        normalized = text_prompt.lower()
+        nums = []
+        nums.extend(re.findall(r"tooth\s*([0-9]{1,2})", normalized))
+        nums.extend(re.findall(r"\b([0-9]{1,2})\b", normalized))
+        valid = sorted({int(n) for n in nums if 1 <= int(n) <= 32})
+        return valid
+
+    def _detect_group_key(self, text_prompt: str):
+        """识别 group 类提示词对应区域"""
+        normalized = text_prompt.lower()
+
+        group_aliases = {
+            "upper_right": [
+                "upper right",
+                "ur teeth",
+                "ur",
+                "右上牙",
+                "右上",
+            ],
+            "upper_left": [
+                "upper left",
+                "ul teeth",
+                "ul",
+                "左上牙",
+                "左上",
+            ],
+            "lower_left": [
+                "lower left",
+                "ll teeth",
+                "ll",
+                "左下牙",
+                "左下",
+            ],
+            "lower_right": [
+                "lower right",
+                "lr teeth",
+                "lr",
+                "右下牙",
+                "右下",
+            ],
+            "upper": ["upper teeth", "upper jaw", "上牙", "上颌"],
+            "lower": ["lower teeth", "lower jaw", "下牙", "下颌"],
+        }
+
+        for group_key, aliases in group_aliases.items():
+            for alias in aliases:
+                if alias in normalized:
+                    return group_key
+        return None
+
+    def _classify_prompt_type(self, text_prompt: str):
+        """将提示词粗分为 single/combo/group/unknown"""
+        group_key = self._detect_group_key(text_prompt)
+        if group_key is not None:
+            return "group", group_key
+
+        tooth_nums = self._extract_tooth_numbers(text_prompt)
+        normalized = text_prompt.lower()
+        combo_markers = [" and ", "&", "和", "与", "、", ","]
+        has_combo_marker = any(marker in normalized for marker in combo_markers)
+
+        if len(tooth_nums) >= 2 or (len(tooth_nums) >= 1 and has_combo_marker):
+            return "combo", None
+        if len(tooth_nums) == 1:
+            return "single", None
+        return "unknown", None
+
+    def _mask_centroid(self, mask: np.ndarray):
+        ys, xs = np.where(mask > 0)
+        if len(xs) == 0:
+            return None
+        return float(xs.mean()), float(ys.mean())
+
+    def _filter_masks_by_group_region(self, group_key: str, masks, confidences, width, height):
+        """根据 group 区域语义过滤掩码"""
+        if len(masks) == 0:
+            return masks, confidences
+
+        cx_mid = width / 2.0
+        cy_mid = height / 2.0
+        kept_masks = []
+        kept_confidences = []
+
+        for mask, conf in zip(masks, confidences):
+            center = self._mask_centroid(mask)
+            if center is None:
+                continue
+            cx, cy = center
+
+            # 适度留边，避免边界牙被误删
+            is_upper = cy <= cy_mid * 1.08
+            is_lower = cy >= cy_mid * 0.92
+            is_left = cx <= cx_mid * 1.08
+            is_right = cx >= cx_mid * 0.92
+
+            keep = False
+            if group_key == "upper":
+                keep = is_upper
+            elif group_key == "lower":
+                keep = is_lower
+            elif group_key == "upper_left":
+                keep = is_upper and is_left
+            elif group_key == "upper_right":
+                keep = is_upper and is_right
+            elif group_key == "lower_left":
+                keep = is_lower and is_left
+            elif group_key == "lower_right":
+                keep = is_lower and is_right
+
+            if keep:
+                kept_masks.append(mask)
+                kept_confidences.append(conf)
+
+        # 若过滤后为空，回退原结果避免过度误删
+        if len(kept_masks) == 0:
+            return masks, confidences
+        return kept_masks, kept_confidences
+
     def _prune_low_quality_multi_candidates(self, masks, confidences):
         """
         在 multi 模式中裁掉低质量尾部候选：
@@ -619,12 +740,25 @@ class TeethSegmentor:
                     valid_masks, valid_confidences
                 )
 
-                # 裁剪明显低质量的尾部候选，减少伪阳性
-                valid_masks, valid_confidences = (
-                    self._prune_low_quality_multi_candidates(
-                        valid_masks, valid_confidences
+                prompt_type, group_key = self._classify_prompt_type(text_prompt)
+
+                if prompt_type == "combo":
+                    tooth_nums = self._extract_tooth_numbers(text_prompt)
+                    expected_count = len(tooth_nums)
+                    if expected_count > 0 and len(valid_masks) > expected_count:
+                        valid_masks = valid_masks[:expected_count]
+                        valid_confidences = valid_confidences[:expected_count]
+                elif prompt_type == "group" and group_key is not None:
+                    valid_masks, valid_confidences = self._filter_masks_by_group_region(
+                        group_key, valid_masks, valid_confidences, w, h
                     )
-                )
+                else:
+                    # 对未知类型保守降噪
+                    valid_masks, valid_confidences = (
+                        self._prune_low_quality_multi_candidates(
+                            valid_masks, valid_confidences
+                        )
+                    )
 
                 if len(valid_masks) > self.args.max_candidates:
                     valid_masks = valid_masks[: self.args.max_candidates]
