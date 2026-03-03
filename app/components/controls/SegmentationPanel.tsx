@@ -16,6 +16,7 @@ export function SegmentationPanel() {
 
   // 从 segmentation store 获取状态和方法
   const {
+    results,
     isSegmenting,
     error,
     availableModels,
@@ -26,6 +27,7 @@ export function SegmentationPanel() {
     selectModel,
     toggleSegmentation,
     setOpacity,
+    clearSegmentation,
     loadModels,
   } = useSegmentationStore();
 
@@ -51,11 +53,20 @@ export function SegmentationPanel() {
     await segment(request);
   }, [currentDataId, selectedModelId, textPrompt, segment]);
 
+  // 清除当前图像的分割结果
+  const handleClearSegmentation = useCallback(() => {
+    if (!currentDataId) return;
+    const confirmed = window.confirm('确定要清除当前分割结果吗？此操作不可撤销。');
+    if (!confirmed) return;
+    clearSegmentation(currentDataId);
+  }, [currentDataId, clearSegmentation]);
+
   // 检查当前数据类型
   const currentData = currentDataId
     ? images.get(currentDataId) || volumes.get(currentDataId)
     : null;
   const isVolume = currentDataId ? volumes.has(currentDataId) : false;
+  const hasSegmentationResult = currentDataId ? results.has(currentDataId) : false;
 
   return (
     <div className="space-y-4">
@@ -103,6 +114,14 @@ export function SegmentationPanel() {
         className="w-full px-4 py-2 bg-primary text-primary-foreground rounded-md hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
       >
         {isSegmenting ? 'Segmenting...' : 'Run Segmentation'}
+      </button>
+
+      <button
+        onClick={handleClearSegmentation}
+        disabled={!currentDataId || isSegmenting || !hasSegmentationResult}
+        className="w-full px-4 py-2 border border-input bg-background rounded-md hover:bg-muted transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+      >
+        Clear
       </button>
 
       {/* 错误提示 */}

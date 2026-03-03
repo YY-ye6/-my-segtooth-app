@@ -33,6 +33,7 @@ interface SegmentationStore {
   selectModel: (modelId: string) => void;                    // 选择分割模型
   toggleSegmentation: () => void;                            // 显示/隐藏分割
   setOpacity: (opacity: number) => void;                     // 设置分割透明度
+  clearSegmentation: (imageId: string) => void;              // 清除指定图像的分割结果
 }
 
 // 创建分割相关 store
@@ -219,5 +220,20 @@ export const useSegmentationStore = create<SegmentationStore>((set, get) => ({
    */
   setOpacity: (opacity: number) => {
     set({ segmentationOpacity: opacity });
+  },
+
+  /**
+   * 清除指定图像的分割结果
+   * @param imageId 图像唯一 ID
+   */
+  clearSegmentation: (imageId: string) => {
+    set((state) => {
+      const newResults = new Map(state.results);
+      newResults.delete(imageId);
+      return {
+        results: newResults,
+        error: null,
+      };
+    });
   },
 }));
